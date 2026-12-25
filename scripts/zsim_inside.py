@@ -1,5 +1,5 @@
 """The part of zsim that runs inside the container. Start it through zsim."""
-import hashlib, json, pathlib, re, signal, subprocess, sys, threading, time
+import hashlib, json, pathlib, re, signal, socket, subprocess, sys, threading, time
 
 HERE = pathlib.Path(__file__).resolve().parent
 job = json.loads(sys.argv[1])
@@ -62,19 +62,25 @@ class Broker:
     def up(self):
         self.p = subprocess.Popen(["mosquitto", "-c", "/tmp/m.conf"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         threading.Thread(target=self.log, args=(self.p,), daemon=True).start()
-        time.sleep(0.5)
-        if self.p.poll() is not None:
-            sys.exit("zsim: the broker did not start")
+        # Listen for messages within milliseconds of the broker opening, or what the app sends first would go unseen.
+        while socket.socket().connect_ex(("127.0.0.1", 1883)):
+            if self.p.poll() is not None:
+                sys.exit("zsim: the broker did not start")
+            time.sleep(0.002)
         self.sub = subprocess.Popen(["mosquitto_sub", "-t", "#", "-F", "%t\t%x"], stdout=subprocess.PIPE, text=True)
         threading.Thread(target=self.show, args=(self.sub,), daemon=True).start()
         time.sleep(0.3)
-        self.on = True
+        self.on, self.frozen = True, False
 
     def down(self):
         self.on = False
         self.sub.kill()
-        self.p.terminate()
+        self.p.kill() if self.frozen else self.p.terminate()
         self.p.wait()
+
+    def freeze(self):
+        self.frozen = True
+        self.p.send_signal(signal.SIGSTOP)
 
     def log(self, p):
         for line in p.stdout:
@@ -114,6 +120,8 @@ def run():
     for item in job["send"]:
         at, _, rest = item.partition(":")
         events.append((float(at), lambda r=rest: broker.send(r)))
+    if job["freeze"]:
+        events.append((float(job["freeze"]), lambda: (say("zsim", "broker frozen"), broker.freeze())))
     if job["drop"]:
         at, length = map(float, job["drop"].split(":"))
         events += [(at, lambda: (say("zsim", "broker stopped"), broker.down())), (at + length, lambda: (broker.up(), say("zsim", "broker started")))]

@@ -100,6 +100,7 @@ def main():
     run.add_argument("--require-client-cert", action="store_true", help="the broker refuses an app without a certificate signed by --ca")
     run.add_argument("--send", action="append", default=[], metavar="AT:TOPIC=TEXT", help="publish at AT seconds. hex:0a1b sends bytes")
     run.add_argument("--drop", metavar="AT:FOR", help="stop the broker at AT seconds for FOR seconds, to test reconnecting")
+    run.add_argument("--freeze", metavar="AT", help="from AT seconds until --drop, the broker keeps the connection but does not answer, like a dead link")
     run.add_argument("--net", action="store_true", help="give the app real network access")
     run.epilog = "Anything after -- goes to CMake, such as -- -DCONFIG_LOG=y"
     test = sub.add_parser("test", help="run test suites with Twister")
@@ -142,6 +143,8 @@ def main():
         fail("--send is AT:TOPIC=TEXT or AT:TOPIC=hex:0a1b, such as 3:some/topic=hello")
     if args.drop and not re.fullmatch(r"[\d.]+:[\d.]+", args.drop):
         fail("--drop is AT:FOR in seconds, such as 5:3")
+    if args.freeze and not (args.drop and re.fullmatch(r"[\d.]+", args.freeze) and float(args.freeze) < float(args.drop.split(":")[0])):
+        fail("--freeze is a time in seconds before that of --drop, such as --freeze 5 --drop 8:3")
     confs = [c.resolve() for c in args.conf]
     for p in [*files.values(), *confs]:
         if not p.is_file():
@@ -150,7 +153,7 @@ def main():
     text = (app / "prj.conf").read_text() if (app / "prj.conf").exists() else ""
     on = lambda name: f"CONFIG_{name}=y" in text.split()
     folders = {repo(app), *(p.parent for p in [*files.values(), *confs])}
-    job = {"app": str(app), "arm": args.arm, "seconds": args.seconds, "broker": args.broker, "send": args.send, "drop": args.drop,
+    job = {"app": str(app), "arm": args.arm, "seconds": args.seconds, "broker": args.broker, "send": args.send, "drop": args.drop, "freeze": args.freeze,
            "client_cert": args.require_client_cert,
            "files": {k: str(v) for k, v in files.items()}, "confs": [str(c) for c in confs], "cmake": args.cmake,
            "networking": on("NETWORKING"), "image": tag}

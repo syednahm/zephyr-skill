@@ -21,7 +21,8 @@ zsim run APP --broker --ca ca.crt --cert broker.crt --key broker.key --send 3:so
 ```
 
 `--broker` answers at the app's own `CONFIG_NET_CONFIG_PEER_IPV4_ADDR`, on 1883 plain and 8883 with TLS, and prints every message. `--send` publishes at a
-time, and `hex:` sends bytes. `--drop 5:3` stops the broker at 5 s for 3 s, to see the app reconnect. The broker certificate must be signed by the CA built into
+time, and `hex:` sends bytes. `--drop 5:3` stops the broker at 5 s for 3 s, to see the app reconnect. `--freeze 3` with it
+leaves the connection open but silent from 3 s, like a dead cellular link, so anything sent then is lost. The broker certificate must be signed by the CA built into
 the app, name that address, and use SHA-256. macOS's own `/usr/bin/openssl` signs with SHA-1 unless given `-sha256`, and the app then rejects it.
 
 The container has no network, so a wrong setting cannot reach a live server. `--net` lifts that. Ask the user first if the app could reach a production system.
