@@ -1,0 +1,3 @@
+tests:
+  zsim.check:
+    platform_allow: native_sim/native/64

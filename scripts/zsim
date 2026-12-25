@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Run Zephyr firmware on this computer, without a board, in a Linux container.
+
+zsim setup                      build the container image, once per Zephyr version
+zsim run APP                    build APP for native_sim with memory checks on, and run it
+zsim run APP --arm              build with this computer's Zephyr SDK and run it on QEMU's Arm Cortex-M33
+zsim test FOLDER [FOLDER ...]   run Zephyr test suites (Twister) on native_sim
+zsim clean                      delete the cached builds
+
+The source is mounted read only and the container has no network unless --net is given, so a run cannot reach a real server.
+Exit status 0 means no crash, no memory error and no failed test.
+"""
+import argparse, fcntl, hashlib, json, os, pathlib, re, shutil, subprocess, sys
+
+HERE = pathlib.Path(__file__).resolve().parent
+VOLUME = "zsim-cache"
+ARM_BOARD = "mps2/an521/cpu0"
+ARM_CACHE = pathlib.Path.home() / ".cache/zsim"
+
+
+def fail(text):
+    sys.exit(f"zsim: {text}")
+
+
+def workspace(start):
+    base = os.environ.get("ZEPHYR_BASE")
+    if base:
+        return pathlib.Path(base).resolve().parent
+    for folder in [start, *start.parents, pathlib.Path.home() / "zephyrproject"]:
+        if (folder / ".west").is_dir():
+            return folder.resolve()
+    fail("no Zephyr workspace found. Set ZEPHYR_BASE")
+
+
+def image(ws, build):
+    reqs = sorted((ws / "zephyr/scripts").glob("requirements*.txt"))
+    docker = HERE / "zsim-image/Dockerfile"
+    digest = hashlib.sha256(b"".join(p.read_bytes() for p in [docker, *reqs])).hexdigest()[:12]
+    tag = f"zsim:{digest}"
+    if subprocess.run(["docker", "info"], capture_output=True).returncode:
+        fail("Docker is not running. Open Docker Desktop and try again")
+    if subprocess.run(["docker", "image", "inspect", tag], capture_output=True).returncode == 0:
+        return tag
+    if not build:
+        print("zsim: building the container image for this Zephyr version, a few minutes, once", flush=True)
+    context = ARM_CACHE / "image"
+    shutil.rmtree(context, ignore_errors=True)
+    context.mkdir(parents=True)
+    for path in [docker, *reqs]:
+        shutil.copy(path, context)
+    if subprocess.run(["docker", "build", "-q", "-t", tag, str(context)]).returncode:
+        fail("the image did not build")
+    return tag
+
+
+def lock(name):
+    """One run at a time for each app, because they share a build folder. Released when zsim ends."""
+    ARM_CACHE.mkdir(parents=True, exist_ok=True)
+    held = open(ARM_CACHE / f"{name}.lock", "w")
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("zsim: waiting for another run of this app", flush=True)
+        fcntl.flock(held, fcntl.LOCK_EX)
+    return held
+
+
+def repo(path):
+    top = subprocess.run(["git", "-C", str(path), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    return pathlib.Path(top.stdout.strip()) if top.returncode == 0 else path
+
+
+def container(tag, ws, folders, job, net):
+    """Folders keep their own paths inside, so file names in errors can be opened."""
+    mounts = {ws, HERE, *folders}
+    mounts = {m for m in mounts if not any(o != m and o in m.parents for o in mounts)}
+    cmd = ["docker", "run", "--rm", "--init", "--cap-add", "NET_ADMIN", "-v", f"{VOLUME}:/cache", "-w", str(ws),
+           "-e", f"ZEPHYR_BASE={ws}/zephyr"]
+    cmd += [] if net else ["--network", "none"]
+    for m in sorted(mounts):
+        cmd += ["-v", f"{m}:{m}:ro"]
+    return subprocess.run([*cmd, tag, "python3", "-u", str(HERE / "zsim_inside.py"), json.dumps(job)]).returncode
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="what", required=True)
+    sub.add_parser("setup")
+    sub.add_parser("clean")
+    run = sub.add_parser("run", help="build and run one app or one test")
+    run.add_argument("app", type=pathlib.Path)
+    run.add_argument("--arm", action="store_true", help="QEMU Cortex-M33 with the real Arm compiler, no memory checks")
+    run.add_argument("--seconds", type=int, default=15, help="how long to let it run (15)")
+    run.add_argument("--conf", type=pathlib.Path, action="append", default=[], help="extra Kconfig file, after the built-in ones")
+    run.add_argument("--broker", action="store_true", help="start an MQTT broker at the app's CONFIG_NET_CONFIG_PEER_IPV4_ADDR and show its traffic. "
+                     "Port 1883 plain, and 8883 TLS with the three files below")
+    run.add_argument("--ca", type=pathlib.Path)
+    run.add_argument("--cert", type=pathlib.Path, help="broker certificate")
+    run.add_argument("--key", type=pathlib.Path, help="broker private key")
+    run.add_argument("--require-client-cert", action="store_true", help="the broker refuses an app without a certificate signed by --ca")
+    run.add_argument("--send", action="append", default=[], metavar="AT:TOPIC=TEXT", help="publish at AT seconds. hex:0a1b sends bytes")
+    run.add_argument("--drop", metavar="AT:FOR", help="stop the broker at AT seconds for FOR seconds, to test reconnecting")
+    run.add_argument("--net", action="store_true", help="give the app real network access")
+    run.epilog = "Anything after -- goes to CMake, such as -- -DCONFIG_LOG=y"
+    test = sub.add_parser("test", help="run test suites with Twister")
+    test.add_argument("folder", type=pathlib.Path, nargs="+")
+    line = sys.argv[1:]
+    cut = line.index("--") if "--" in line else len(line)
+    args = parser.parse_args(line[:cut])
+    args.cmake = line[cut + 1:]
+
+    if args.what == "clean":
+        shutil.rmtree(ARM_CACHE, ignore_errors=True)
+        return subprocess.run(["docker", "volume", "rm", "-f", VOLUME]).returncode
+    paths = [p.resolve() for p in (args.folder if args.what == "test" else [args.app] if args.what == "run" else [])]
+    for p in paths:
+        if not p.is_dir():
+            fail(f"{p} is not a folder")
+        if " " in str(p):
+            fail(f"Zephyr cannot build from a path with a space: {p}")
+    ws = workspace(paths[0] if paths else pathlib.Path.cwd())
+    tag = image(ws, args.what == "setup")
+    if args.what == "setup":
+        print(f"{tag} is ready for {ws}")
+        return 0
+    if args.what == "test":
+        if args.cmake:
+            fail("test takes no CMake options. Put them in the suite's tests.yaml")
+        return container(tag, ws, {repo(p) for p in paths}, {"test": [str(p) for p in paths]}, False)
+
+    app = paths[0]
+    files = {n: getattr(args, n).resolve() for n in ("ca", "cert", "key") if getattr(args, n)}
+    if files and len(files) != 3:
+        fail("TLS needs --ca, --cert and --key together")
+    if args.require_client_cert and not files:
+        fail("--require-client-cert needs --ca, --cert and --key")
+    if args.what == "run" and not (app / "CMakeLists.txt").is_file():
+        fail(f"{app} has no CMakeLists.txt, so it is not a Zephyr app")
+    if (files or args.send or args.drop) and not args.broker:
+        fail("--ca, --send and --drop need --broker")
+    if not all(re.fullmatch(r"[\d.]+:[^=]+=(hex:([0-9a-fA-F]{2})*|(?!hex:).*)", s, re.S) for s in args.send):
+        fail("--send is AT:TOPIC=TEXT or AT:TOPIC=hex:0a1b, such as 3:some/topic=hello")
+    if args.drop and not re.fullmatch(r"[\d.]+:[\d.]+", args.drop):
+        fail("--drop is AT:FOR in seconds, such as 5:3")
+    confs = [c.resolve() for c in args.conf]
+    for p in [*files.values(), *confs]:
+        if not p.is_file():
+            fail(f"{p} does not exist")
+    # prj.conf decides what the simulated board needs. The app itself is not changed.
+    text = (app / "prj.conf").read_text() if (app / "prj.conf").exists() else ""
+    on = lambda name: f"CONFIG_{name}=y" in text.split()
+    folders = {repo(app), *(p.parent for p in [*files.values(), *confs])}
+    job = {"app": str(app), "arm": args.arm, "seconds": args.seconds, "broker": args.broker, "send": args.send, "drop": args.drop,
+           "client_cert": args.require_client_cert,
+           "files": {k: str(v) for k, v in files.items()}, "confs": [str(c) for c in confs], "cmake": args.cmake,
+           "networking": on("NETWORKING"), "image": tag}
+    name = hashlib.sha256(str(app).encode()).hexdigest()[:12]
+    held = lock(name)  # noqa: F841, kept open until the end
+    if args.arm:
+        build, build_log = ARM_CACHE / name, ARM_CACHE / f"{name}.log"
+        extra = [str(HERE / "zsim-image/arm-net.conf")] if on("NETWORKING") else []
+        venv = ws / ".venv/bin"
+        env = dict(os.environ, PATH=f"{venv}:{os.environ['PATH']}", ZEPHYR_BASE=str(ws / "zephyr"))
+        west = shutil.which("west", path=env["PATH"]) or fail("west is not installed in the workspace's .venv or on PATH")
+        joined = ";".join(extra + [str(c) for c in confs])
+        # A build folder keeps its old -D options and settings files, so start afresh when any setting changed.
+        want, stamp = json.dumps([joined, args.cmake, [pathlib.Path(c).read_text() for c in [*extra, *confs, app / "CMakeLists.txt"]]]), build / "zsim.stamp"
+        same = stamp.exists() and stamp.read_text() == want
+        cmd = [west, "build", "-p", "auto" if same else "always", "-b", ARM_BOARD, "-d", str(build), str(app), "--", f"-DEXTRA_CONF_FILE={joined}", *args.cmake]
+        with open(build_log, "w") as log:
+            code = subprocess.run(cmd, cwd=ws, env=env, stdout=log, stderr=subprocess.STDOUT).returncode
+        if code:
+            lines = build_log.read_text().splitlines()
+            print("\n".join([l[:300] for l in lines if re.search("error|undefined reference|multiple definition|overflowed", l, re.I) and ".c.obj" not in l][:15] or lines[-15:]))
+            fail(f"the Arm build failed. Full log: {build_log}")
+        stamp.write_text(want)
+        job["build"] = str(build)
+        folders.add(build)
+    return container(tag, ws, folders, job, args.net)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
